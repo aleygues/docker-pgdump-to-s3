@@ -58,10 +58,7 @@ function sh(command: string, cwd: string) {
     exec(command, { cwd }, (error, stdout, stderr) => {
       if (error) {
         console.log(`error: ${error.message}`);
-        return reject();
-      }
-      if (stderr) {
-        return reject(stderr);
+        return reject(stderr || error.message);
       }
       resolve(stdout);
     });
@@ -107,7 +104,7 @@ async function dump() {
     frequency: "daily" | "hourly" | "weekly";
     daysRetention: number;
   }[] = [];
-  {
+  try {
     const output = (await sh(
       `docker inspect ${containersIds.join(" ")}`,
       ".",
@@ -181,6 +178,9 @@ async function dump() {
           : 7,
       });
     }
+  } catch (e) {
+    console.error(`Unable to inspect containers`, e);
+    return;
   }
 
   // generate dumps
