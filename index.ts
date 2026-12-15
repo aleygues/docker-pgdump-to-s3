@@ -41,6 +41,10 @@ const s3 =
       })
     : undefined;
 
+console.log(
+  `S3 client ${s3 ? "configured" : "NOT configured"} (endpoint=${process.env.S3_API_ENDPOINT}, bucket=${process.env.S3_BUCKET_NAME}, key=${!!process.env.S3_API_KEY})`,
+);
+
 // start cron job (run every hour)
 new CronJob(
   "*/1 * * * *",
@@ -91,7 +95,9 @@ async function dump() {
       .filter((e) => !!e);
   }
 
-  console.log(`${containersIds.length} container(s) to dump found`);
+  console.log(
+    `${containersIds.length} container(s) to dump found: ${containersIds.join(", ")}`,
+  );
   if (!containersIds.length) {
     return;
   }
@@ -178,6 +184,15 @@ async function dump() {
           : 7,
       });
     }
+
+    console.log(
+      `Parsed ${containersData.length} container(s) with valid pgdump labels:`,
+    );
+    for (const c of containersData) {
+      console.log(
+        `  - ${c.id.slice(0, 12)} prefix=${c.prefix} user=${c.username} freq=${c.frequency} retention=${c.daysRetention}d`,
+      );
+    }
   } catch (e) {
     console.error(`Unable to inspect containers`, e);
     return;
@@ -187,8 +202,9 @@ async function dump() {
   let remoteDumps: string[] = [];
   try {
     remoteDumps = await getRemoteDumps();
-  } catch {
-    console.error(`Unable to list all s3 objects`);
+    console.log(`Found ${remoteDumps.length} remote dump(s) in bucket`);
+  } catch (e) {
+    console.error(`Unable to list all s3 objects`, e);
     return;
   }
   for (const container of containersData) {
@@ -198,7 +214,12 @@ async function dump() {
       container.frequency === "daily" ? DAILY_FORMAT : HOURLY_FORMAT,
     )}`;
 
+    console.log(
+      `Checking container ${container.id.slice(0, 12)} (prefix=${container.prefix}), searchKey=${searchKey}`,
+    );
+
     if (remoteDumps.find((dump) => dump.startsWith(searchKey))) {
+      console.log(`A dump already exists for ${searchKey}, skipping`);
       continue;
     }
 
@@ -209,6 +230,9 @@ async function dump() {
       const dumpPath = path.join(
         routinePath,
         `pgdump_${container.prefix}_${format(new Date(), DATETIME_FORMAT)}.sql`,
+      );
+      console.log(
+        `Generating dump for container ${container.id.slice(0, 12)} -> ${dumpPath}`,
       );
       await sh(
         `docker exec ${container.id} pg_dumpall -c -U ${container.username} > "${dumpPath}"`,
