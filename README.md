@@ -21,6 +21,7 @@ services:
             - S3_REGION=
             - S3_API_ENDPOINT=
             - S3_BUCKET_NAME=
+            # - RUN_ON_STARTUP=false # uncomment to disable the dump routine run at container start (enabled by default)
         volumes:
             - /var/run/docker.sock:/var/run/docker.sock
         deploy:

@@ -1,28 +1,23 @@
-import { exec } from "child_process";
+import { exec, spawn } from "child_process";
 import { format, subDays } from "date-fns";
 import { CronJob } from "cron";
-import fs from "fs";
-import path from "path";
 import {
   S3Client,
-  PutObjectCommand,
-  PutObjectCommandInput,
   ListObjectsCommandInput,
   ListObjectsCommand,
   DeleteObjectsCommandInput,
   DeleteObjectsCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
 } from "@aws-sdk/client-s3";
 
-const DUMPS_PATH = process.env.DUMPS_PATH || `/dumps`;
 const DATETIME_FORMAT = "yyyy-MM-dd_HH-mm-ss";
 const DAILY_FORMAT = "yyyy-MM-dd";
 const HOURLY_FORMAT = "yyyy-MM-dd_HH";
-
-// if needed, we should create the dumps folder
-if (!fs.existsSync(DUMPS_PATH)) {
-  console.log(`Dumps folder has been created (${DUMPS_PATH})`);
-  fs.mkdirSync(DUMPS_PATH, { recursive: true });
-}
+// minimum size of a multipart part (except the last one)
+const PART_SIZE = 5 * 1024 * 1024;
 
 // prepare s3
 const s3 =
@@ -65,6 +60,17 @@ new CronJob(
   "Europe/Paris",
 ).start();
 
+// run the dump routine immediately at startup, unless disabled
+const runOnStartup = !["false", "0"].includes(
+  (process.env.RUN_ON_STARTUP ?? "true").toLowerCase(),
+);
+if (runOnStartup) {
+  console.log(
+    `Running dump routine at startup (set RUN_ON_STARTUP=false to disable)`,
+  );
+  dump();
+}
+
 // run a sh command as a Promise, it returns a promise with the output
 function sh(command: string, cwd: string) {
   return new Promise((resolve, reject) => {
@@ -101,17 +107,6 @@ async function dump() {
 
 // run the dump routine (isDumpRunning is managed by the caller)
 async function dumpRoutine() {
-  const routineDatetime = new Date().toISOString();
-  const routinePath = path.join(DUMPS_PATH, routineDatetime);
-
-  // clean dumps folder
-  try {
-    await clearDumpsFolder();
-    console.log(`Dumps folder has been cleaned`);
-  } catch {
-    console.error(`Unable to clean dumps folder`);
-  }
-
   // get all containers ids with fr.aleygues.pgdump label
   let containersIds: string[] = [];
   {
@@ -253,59 +248,29 @@ async function dumpRoutine() {
       continue;
     }
 
+    const key = `pgdump_${container.prefix}_${format(new Date(), DATETIME_FORMAT)}.sql`;
     try {
-      if (!fs.existsSync(routinePath)) {
-        fs.mkdirSync(routinePath, { recursive: true });
-      }
-      const dumpPath = path.join(
-        routinePath,
-        `pgdump_${container.prefix}_${format(new Date(), DATETIME_FORMAT)}.sql`,
-      );
       console.log(
-        `Generating dump for container ${container.id.slice(0, 12)} -> ${dumpPath}`,
+        `Streaming dump of container ${container.id.slice(0, 12)} -> s3://${process.env.S3_BUCKET_NAME}/${key}`,
       );
-      await sh(
-        `docker exec ${container.id} pg_dumpall -c -U ${container.username} > "${dumpPath}"`,
-        ".",
-      );
+      await streamDumpToS3(container, key);
       console.log(
-        `Dump of container ${container.id} has been generated, pushing`,
+        `Dump of container ${container.id} has been pushed, cleaning`,
       );
 
-      // here we may think it's OK!
       try {
-        await pushDump(dumpPath, container.prefix, container.daysRetention);
-        console.log(
-          `Dump of container ${container.id} has been pushed, cleaning`,
+        await clearDumps(
+          container.prefix,
+          container.daysRetention,
+          remoteDumps,
         );
-
-        try {
-          await clearDumps(
-            container.prefix,
-            container.daysRetention,
-            remoteDumps,
-          );
-          console.log(
-            `Dumps starting with pgdump_${container.prefix} and older than ${container.daysRetention} days has been deleted`,
-          );
-        } catch {
-          console.error(
-            `Unable to clean old dumps for prefix ${container.prefix} and days retention of ${container.daysRetention}`,
-          );
-        }
+        console.log(
+          `Dumps starting with pgdump_${container.prefix} and older than ${container.daysRetention} days has been deleted`,
+        );
       } catch {
-        console.error(`Unable to push ${dumpPath}`);
-      } finally {
-        try {
-          fs.rmSync(dumpPath, { force: true });
-          console.log(
-            `Dump of container ${container.id} has been deleted locally`,
-          );
-        } catch (e) {
-          console.error(
-            `Unable to delete locally dump of container ${container.id}`,
-          );
-        }
+        console.error(
+          `Unable to clean old dumps for prefix ${container.prefix} and days retention of ${container.daysRetention}`,
+        );
       }
     } catch (e) {
       console.debug(`Error is: `, e);
@@ -313,7 +278,6 @@ async function dumpRoutine() {
       continue;
     }
   }
-
 }
 
 async function getRemoteDumps(): Promise<string[]> {
@@ -333,23 +297,103 @@ async function getRemoteDumps(): Promise<string[]> {
   return result.Contents?.map((content) => content.Key ?? "") ?? [];
 }
 
-async function pushDump(path: string, prefix: string, daysRetention: number) {
-  const fileContent = fs.readFileSync(path);
-  const filename = path.split("/").pop();
+// stream the dump of a container directly to S3 (multipart upload),
+// without writing anything to the local filesystem
+async function streamDumpToS3(
+  container: { id: string; username: string },
+  key: string,
+) {
+  if (!s3) {
+    throw new Error(`S3 client is not configured`);
+  }
+  const Bucket = process.env.S3_BUCKET_NAME;
 
-  const bucketParams: PutObjectCommandInput = {
-    Bucket: process.env.S3_BUCKET_NAME,
-    Key: filename,
-    Body: fileContent,
+  const createResult = await s3.send(
+    new CreateMultipartUploadCommand({ Bucket, Key: key }),
+  );
+  const UploadId = createResult.UploadId;
+  if (!UploadId) {
+    throw new Error(`Unable to start multipart upload for ${key}`);
+  }
+
+  const abort = async () => {
+    try {
+      await s3.send(
+        new AbortMultipartUploadCommand({ Bucket, Key: key, UploadId }),
+      );
+    } catch (e) {
+      console.error(`Unable to abort multipart upload for ${key}`, e);
+    }
   };
 
-  const result = await s3?.send(new PutObjectCommand(bucketParams));
+  const child = spawn("docker", [
+    "exec",
+    container.id,
+    "pg_dumpall",
+    "-c",
+    "-U",
+    container.username,
+  ]);
+  let stderr = "";
+  child.stderr.on("data", (data) => (stderr += data.toString()));
+  const closed = new Promise<number>((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (code) => resolve(code ?? 1));
+  });
 
-  if (
-    !result ||
-    (result.$metadata.httpStatusCode && result.$metadata.httpStatusCode > 299)
-  ) {
-    throw new Error();
+  try {
+    const parts: { ETag: string; PartNumber: number }[] = [];
+    let partNumber = 1;
+    let buffer = Buffer.alloc(0);
+
+    const uploadPart = async (body: Buffer) => {
+      const result = await s3.send(
+        new UploadPartCommand({
+          Bucket,
+          Key: key,
+          UploadId,
+          PartNumber: partNumber,
+          Body: body,
+        }),
+      );
+      parts.push({ ETag: result.ETag ?? "", PartNumber: partNumber });
+      partNumber++;
+    };
+
+    for await (const chunk of child.stdout) {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= PART_SIZE) {
+        await uploadPart(buffer.subarray(0, PART_SIZE));
+        buffer = buffer.subarray(PART_SIZE);
+      }
+    }
+    if (buffer.length > 0) {
+      await uploadPart(buffer);
+    }
+
+    // only complete the upload if pg_dumpall exited successfully
+    const exitCode = await closed;
+    if (exitCode !== 0) {
+      throw new Error(
+        `pg_dumpall exited with code ${exitCode}: ${stderr || "no stderr output"}`,
+      );
+    }
+    if (parts.length === 0) {
+      throw new Error(`pg_dumpall produced no output`);
+    }
+
+    await s3.send(
+      new CompleteMultipartUploadCommand({
+        Bucket,
+        Key: key,
+        UploadId,
+        MultipartUpload: { Parts: parts },
+      }),
+    );
+  } catch (e) {
+    child.kill();
+    await abort();
+    throw e;
   }
 }
 
@@ -387,28 +431,6 @@ async function clearDumps(
       (result.$metadata.httpStatusCode && result.$metadata.httpStatusCode > 299)
     ) {
       throw new Error();
-    }
-  }
-}
-
-async function clearDumpsFolder() {
-  const entries = fs.readdirSync(DUMPS_PATH, { withFileTypes: true });
-  const folders = entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
-
-  // Keep the most recent existing folder (very previous run) and delete older ones (N-1, etc.)
-  const foldersToDelete = folders.slice(0, -1);
-
-  for (const folder of foldersToDelete) {
-    try {
-      fs.rmSync(path.join(DUMPS_PATH, folder), {
-        recursive: true,
-        force: true,
-      });
-    } catch (e) {
-      console.error(`Unable to delete ${folder} in dumps folder`);
     }
   }
 }
