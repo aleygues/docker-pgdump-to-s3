@@ -45,10 +45,19 @@ console.log(
   `S3 client ${s3 ? "configured" : "NOT configured"} (endpoint=${process.env.S3_API_ENDPOINT}, bucket=${process.env.S3_BUCKET_NAME}, key=${!!process.env.S3_API_KEY})`,
 );
 
+// flag to prevent concurrent runs
+let isDumpRunning = false;
+
 // start cron job (run every hour)
 new CronJob(
   "*/1 * * * *",
-  dump,
+  () => {
+    if (isDumpRunning) {
+      console.log(`Previous dump job still running, skipping this run`);
+      return;
+    }
+    dump();
+  },
   () => {
     console.log(`Dump job has been completed`);
   },
@@ -59,18 +68,28 @@ new CronJob(
 // run a sh command as a Promise, it returns a promise with the output
 function sh(command: string, cwd: string) {
   return new Promise((resolve, reject) => {
-    exec(command, { cwd }, (error, stdout, stderr) => {
-      if (error) {
-        console.log(`error: ${error.message}`);
-        return reject(stderr || error.message);
-      }
-      resolve(stdout);
-    });
+    exec(
+      command,
+      { cwd, maxBuffer: 1024 * 1024 * 100 }, // 100 MB buffer
+      (error, stdout, stderr) => {
+        if (error) {
+          console.log(`error: ${error.message}`);
+          return reject(stderr || error.message);
+        }
+        resolve(stdout);
+      },
+    );
   });
 }
 
 // run the dump routine
 async function dump() {
+  if (isDumpRunning) {
+    console.log(`Dump already running, skipping`);
+    return;
+  }
+  isDumpRunning = true;
+
   const routineDatetime = new Date().toISOString();
   const routinePath = path.join(DUMPS_PATH, routineDatetime);
 
@@ -99,6 +118,7 @@ async function dump() {
     `${containersIds.length} container(s) to dump found: ${containersIds.join(", ")}`,
   );
   if (!containersIds.length) {
+    isDumpRunning = false;
     return;
   }
 
@@ -195,6 +215,7 @@ async function dump() {
     }
   } catch (e) {
     console.error(`Unable to inspect containers`, e);
+    isDumpRunning = false;
     return;
   }
 
@@ -205,6 +226,7 @@ async function dump() {
     console.log(`Found ${remoteDumps.length} remote dump(s) in bucket`);
   } catch (e) {
     console.error(`Unable to list all s3 objects`, e);
+    isDumpRunning = false;
     return;
   }
   for (const container of containersData) {
@@ -283,6 +305,8 @@ async function dump() {
       continue;
     }
   }
+
+  isDumpRunning = false;
 }
 
 async function getRemoteDumps(): Promise<string[]> {
@@ -303,7 +327,6 @@ async function getRemoteDumps(): Promise<string[]> {
 }
 
 async function pushDump(path: string, prefix: string, daysRetention: number) {
-  // first, push new dump
   const fileContent = fs.readFileSync(path);
   const filename = path.split("/").pop();
 
@@ -320,31 +343,6 @@ async function pushDump(path: string, prefix: string, daysRetention: number) {
     (result.$metadata.httpStatusCode && result.$metadata.httpStatusCode > 299)
   ) {
     throw new Error();
-  }
-
-  // if it succeed, we should delete the old ones
-  try {
-    const fileContent = fs.readFileSync(path);
-    const filename = path.split("/").pop();
-
-    const bucketParams: PutObjectCommandInput = {
-      Bucket: process.env.S3_BUCKET_NAME,
-      Key: filename,
-      Body: fileContent,
-    };
-
-    const result = await s3?.send(new PutObjectCommand(bucketParams));
-
-    if (
-      !result ||
-      (result.$metadata.httpStatusCode && result.$metadata.httpStatusCode > 299)
-    ) {
-      console.error(`Unable to push ${filename}`);
-      return;
-    }
-  } catch (e) {
-    console.error(`Unable to push`);
-    return;
   }
 }
 
