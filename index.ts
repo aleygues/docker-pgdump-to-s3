@@ -90,6 +90,17 @@ async function dump() {
   }
   isDumpRunning = true;
 
+  try {
+    await dumpRoutine();
+  } catch (e) {
+    console.error(`Dump routine failed`, e);
+  } finally {
+    isDumpRunning = false;
+  }
+}
+
+// run the dump routine (isDumpRunning is managed by the caller)
+async function dumpRoutine() {
   const routineDatetime = new Date().toISOString();
   const routinePath = path.join(DUMPS_PATH, routineDatetime);
 
@@ -118,7 +129,6 @@ async function dump() {
     `${containersIds.length} container(s) to dump found: ${containersIds.join(", ")}`,
   );
   if (!containersIds.length) {
-    isDumpRunning = false;
     return;
   }
 
@@ -215,7 +225,6 @@ async function dump() {
     }
   } catch (e) {
     console.error(`Unable to inspect containers`, e);
-    isDumpRunning = false;
     return;
   }
 
@@ -226,7 +235,6 @@ async function dump() {
     console.log(`Found ${remoteDumps.length} remote dump(s) in bucket`);
   } catch (e) {
     console.error(`Unable to list all s3 objects`, e);
-    isDumpRunning = false;
     return;
   }
   for (const container of containersData) {
@@ -306,7 +314,6 @@ async function dump() {
     }
   }
 
-  isDumpRunning = false;
 }
 
 async function getRemoteDumps(): Promise<string[]> {
