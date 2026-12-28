@@ -45,7 +45,7 @@ let isDumpRunning = false;
 
 // start cron job (run every hour)
 new CronJob(
-  "*/1 * * * *",
+  "*/5 * * * *",
   () => {
     if (isDumpRunning) {
       console.log(`Previous dump job still running, skipping this run`);
